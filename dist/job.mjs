@@ -1,6 +1,6 @@
 // meta-job/src/job.ts
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 
@@ -249,6 +249,9 @@ var COUNTED_TYPES = { legend: true, homeVillage: true };
 var MAIN_SHARE = 0.25;
 var MAX_MAIN = 3;
 var HERO_SLOTS = 4;
+var PART_SHARE = 0.05;
+var VARIATIONS = 5;
+var LOADOUTS = 2;
 var battleKey = (b) => [b.attacker, b.defender, b.stars, b.destruction, b.code].join("|");
 function countBattles(logs) {
   const most = /* @__PURE__ */ new Map();
@@ -291,31 +294,31 @@ function classify(battle, catalog) {
   const main2 = [...space].sort((a, b) => b[1] - a[1] || a[0] - b[0]).filter(([, s], i) => i === 0 || s >= total * MAIN_SHARE).slice(0, MAX_MAIN).map(([id]) => id);
   return { battle, army, main: main2, siege, space, armyKey: `${partsKey(army.units)}|${partsKey(army.spells)}` };
 }
+var kindId = (main2, siege) => `${[...main2].sort((a, b) => a - b).join("-")}${siege === null ? "" : `_${siege}`}`;
 function closeness(a, b) {
   const shared = a.main.filter((id) => b.main.includes(id)).length;
   if (shared === 0) return 0;
   const jaccard = shared / (a.main.length + b.main.length - shared);
   return jaccard * 2 + (a.siege === b.siege ? 1 : 0);
 }
-function mostCommon(values, keyOf) {
-  const counts = /* @__PURE__ */ new Map();
+function byCount(values, keyOf) {
+  const groups = /* @__PURE__ */ new Map();
   for (const value of values) {
     const key = keyOf(value);
-    const seen = counts.get(key);
-    if (seen) seen.n++;
-    else counts.set(key, { value, n: 1 });
+    const group = groups.get(key);
+    if (group) group.push(value);
+    else groups.set(key, [value]);
   }
-  let best;
-  for (const entry of counts.values()) if (!best || entry.n > best.n) best = entry;
-  return best;
+  return [...groups.values()].sort((a, b) => b.length - a.length);
 }
+var mostCommon = (values, keyOf) => byCount(values, keyOf)[0]?.[0];
 function summarize(group, total, catalog) {
   const all = group.all;
   const n = all.length;
   const sum = (f) => all.reduce((a, c) => a + f(c), 0);
-  const composition = mostCommon(all, (c) => c.armyKey).value;
+  const composition = mostCommon(all, (c) => c.armyKey);
   const sameArmy = all.filter((c) => c.armyKey === composition.armyKey);
-  const code = mostCommon(sameArmy, (c) => c.battle.code).value.battle.code;
+  const code = mostCommon(sameArmy, (c) => c.battle.code).battle.code;
   const spellCounts = /* @__PURE__ */ new Map();
   for (const c of all) for (const id of new Set(c.army.spells.map((s) => s.id))) spellCounts.set(id, (spellCounts.get(id) ?? 0) + 1);
   const byHero = /* @__PURE__ */ new Map();
@@ -332,8 +335,8 @@ function summarize(group, total, catalog) {
     return {
       id,
       battles: loadouts.length,
-      pet: mostCommon(pets, String)?.value ?? null,
-      equipment: mostCommon(gear, (l) => l.equipment.join("_"))?.value.equipment ?? []
+      pet: mostCommon(pets, String) ?? null,
+      equipment: mostCommon(gear, (l) => l.equipment.join("_"))?.equipment ?? []
     };
   });
   return {
@@ -350,12 +353,86 @@ function summarize(group, total, catalog) {
     research: regulars(armyUsage(all.map((c) => ({ attack: true, armyShareCode: c.battle.code })), catalog))
   };
 }
-function summarizeMeta(battles, players, catalog, fetchedAt, { minBattles = 15, minShare = 0.01 } = {}) {
+var round = (x, places) => Math.round(x * 10 ** places) / 10 ** places;
+var SHARE_PLACES = 4;
+function results(battles) {
+  let three = 0;
+  let stars = 0;
+  for (const { battle } of battles) {
+    if (battle.stars === 3) three++;
+    stars += battle.stars;
+  }
+  return { threeStarRate: round(three / battles.length, SHARE_PLACES), avgStars: round(stars / battles.length, 3) };
+}
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) / 2)];
+}
+function summarizeKind(group, total, catalog) {
+  const all = group.all;
+  const n = all.length;
+  const share = (part, whole) => round(part / whole, SHARE_PLACES);
+  const variations = byCount(all, (c) => c.armyKey).slice(0, VARIATIONS).map((same) => ({
+    code: mostCommon(same, (c) => c.battle.code).battle.code,
+    units: same[0].army.units,
+    spells: same[0].army.spells,
+    battles: same.length,
+    ...results(same)
+  }));
+  const brought = /* @__PURE__ */ new Map();
+  const add = (parts2, spell) => {
+    const here = /* @__PURE__ */ new Map();
+    for (const { id, count } of parts2) here.set(id, (here.get(id) ?? 0) + count);
+    for (const [id, count] of here) {
+      const entry = brought.get(id) ?? { spell, counts: [] };
+      entry.counts.push(count);
+      brought.set(id, entry);
+    }
+  };
+  for (const c of all) {
+    const clanSiege = c.siege !== null && !c.army.units.some((u) => u.id === c.siege) ? c.army.clanUnits.filter((u) => u.id === c.siege) : [];
+    add([...c.army.units, ...clanSiege], false);
+    add(c.army.spells, true);
+  }
+  const parts = [...brought].filter(([, p]) => p.counts.length >= n * PART_SHARE).sort(([idA, a], [idB, b]) => Number(a.spell) - Number(b.spell) || b.counts.length - a.counts.length || idA - idB).map(([id, p]) => ({ id, share: share(p.counts.length, n), typical: median(p.counts) }));
+  const byHero = /* @__PURE__ */ new Map();
+  for (const c of all) {
+    for (const h of c.army.heroes) {
+      const list = byHero.get(h.id) ?? [];
+      list.push(h);
+      byHero.set(h.id, list);
+    }
+  }
+  const heroes = [...byHero].sort((a, b) => b[1].length - a[1].length || a[0] - b[0]).slice(0, HERO_SLOTS).map(([id, loadouts]) => {
+    const pets = loadouts.flatMap((l) => l.pet === null ? [] : [l.pet]);
+    const pairs = loadouts.flatMap((l) => l.equipment.length > 0 ? [[...l.equipment].sort((a, b) => a - b)] : []);
+    return {
+      id,
+      share: share(loadouts.length, n),
+      pets: byCount(pets, String).slice(0, LOADOUTS).map((same) => ({ id: same[0], share: share(same.length, loadouts.length) })),
+      equipment: byCount(pairs, (ids) => ids.join("_")).slice(0, LOADOUTS).map((same) => ({ ids: same[0], share: share(same.length, loadouts.length) }))
+    };
+  });
+  return {
+    id: kindId(group.main, group.siege),
+    main: group.main,
+    siege: group.siege,
+    battles: n,
+    share: share(n, total),
+    ...results(all),
+    avgDestruction: round(all.reduce((a, c) => a + c.battle.destruction, 0) / n, 2),
+    variations,
+    parts,
+    heroes,
+    research: regulars(armyUsage(all.map((c) => ({ attack: true, armyShareCode: c.battle.code })), catalog))
+  };
+}
+function groupBattles(battles, catalog, { minBattles = 15, minShare = 0.01 }) {
   const classified = battles.flatMap((b) => classify(b, catalog) ?? []);
   const total = classified.length;
   const groups = /* @__PURE__ */ new Map();
   for (const c of classified) {
-    const key = `${[...c.main].sort((a, b) => a - b).join("+")}|${c.siege ?? ""}`;
+    const key = kindId(c.main, c.siege);
     const group = groups.get(key) ?? { main: [], siege: c.siege, own: [], all: [] };
     group.own.push(c);
     groups.set(key, group);
@@ -380,8 +457,18 @@ function summarizeMeta(battles, players, catalog, fetchedAt, { minBattles = 15, 
     if (target) target.all.push(...small.own);
     else other += small.own.length;
   }
-  const archetypes = kept.map((g) => summarize(g, total, catalog)).sort((a, b) => b.battles - a.battles || b.threeStarRate - a.threeStarRate);
+  return { total, other, kept };
+}
+var mostUsedFirst = (a, b) => b.battles - a.battles || b.threeStarRate - a.threeStarRate;
+function summarizeMeta(battles, players, catalog, fetchedAt, options = {}) {
+  const { total, other, kept } = groupBattles(battles, catalog, options);
+  const archetypes = kept.map((g) => summarize(g, total, catalog)).sort(mostUsedFirst);
   return { fetchedAt, players, battles: total, other, archetypes };
+}
+function summarizeMetaV2(battles, players, catalog, fetchedAt, options = {}) {
+  const { total, other, kept } = groupBattles(battles, catalog, options);
+  const kinds = kept.map((g) => summarizeKind(g, total, catalog)).sort(mostUsedFirst);
+  return { fetchedAt, players, battles: total, other, kinds };
 }
 var emptyHistory = () => ({ battles: /* @__PURE__ */ new Map(), players: /* @__PURE__ */ new Map() });
 function mergeRun(history, logs, at, windowDays = WINDOW_DAYS) {
@@ -397,7 +484,7 @@ function mergeRun(history, logs, at, windowDays = WINDOW_DAYS) {
   for (const log of logs) players.set(log.tag, at);
   return { battles, players };
 }
-function summarizeHistory(history, catalog, at, windowDays = WINDOW_DAYS, options) {
+function inWindow(history, at, windowDays) {
   const cutoff = at - windowDays * DAY_MS;
   const battles = [];
   let from = at;
@@ -408,7 +495,15 @@ function summarizeHistory(history, catalog, at, windowDays = WINDOW_DAYS, option
   }
   let players = 0;
   for (const last of history.players.values()) if (last > cutoff) players++;
+  return { battles, from, players };
+}
+function summarizeHistory(history, catalog, at, windowDays = WINDOW_DAYS, options) {
+  const { battles, from, players } = inWindow(history, at, windowDays);
   return { version: 1, ...summarizeMeta(battles, players, catalog, at, options), from, windowDays };
+}
+function summarizeHistoryV2(history, catalog, at, windowDays = WINDOW_DAYS, options) {
+  const { battles, from, players } = inWindow(history, at, windowDays);
+  return { version: 2, ...summarizeMetaV2(battles, players, catalog, at, options), from, windowDays };
 }
 var BATTLE_FIELDS = 8;
 function encodeHistory(history) {
@@ -559,6 +654,7 @@ async function main() {
   const started = Date.now();
   const statePath = option("--state") ?? "state/battles.json.gz";
   const outPath = option("--out") ?? "meta.json";
+  const outV2Path = option("--out-v2") ?? join(dirname(outPath), "meta-v2.json");
   const fixturePath = option("--dry-run");
   let catalogRaw;
   let logs;
@@ -583,12 +679,17 @@ async function main() {
   const history = mergeRun(await loadHistory(statePath), logs, at);
   const meta = summarizeHistory(history, catalog, at);
   if (meta.battles === 0) throw new Fatal("The battles kept have no Legend League attacks; nothing published.");
+  const metaV2 = summarizeHistoryV2(history, catalog, at);
   const state = gzipSync(JSON.stringify(encodeHistory(history)));
   await writeFileIn(statePath, state);
-  await writeFileIn(outPath, `${JSON.stringify(meta)}
-`);
+  const json = `${JSON.stringify(meta)}
+`;
+  const jsonV2 = `${JSON.stringify(metaV2)}
+`;
+  await writeFileIn(outPath, json);
+  await writeFileIn(outV2Path, jsonV2);
   console.log(
-    `Kept ${history.battles.size} battles (${Math.round(state.length / 1024)} KB). Published ${meta.battles} battles by and against ${meta.players} players in ${meta.archetypes.length} kinds of army (${seconds(started)}).`
+    `Kept ${history.battles.size} battles (${Math.round(state.length / 1024)} KB). Published ${meta.battles} battles by and against ${meta.players} players in ${meta.archetypes.length} kinds of army (meta.json ${Math.round(json.length / 1024)} KB, meta-v2.json ${Math.round(jsonV2.length / 1024)} KB, ${seconds(started)}).`
   );
 }
 main().catch((error) => {

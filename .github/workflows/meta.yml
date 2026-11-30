@@ -1,6 +1,7 @@
 # Goes to .github/workflows/meta.yml in kebas3/companion-meta.
 # Twice a day: reads every Legend League I player's battle log, adds the battles to those kept from
-# earlier runs (state/, in the Actions cache) and commits the summary, meta.json, when it changed.
+# earlier runs (state/, in the Actions cache) and commits the summaries, meta-v2.json (what the app
+# reads) and meta.json (version 1, for apps not yet updated), when they changed.
 name: Meta armies
 
 on:
@@ -46,13 +47,13 @@ jobs:
           path: state
           key: meta-state-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Publish meta.json
+      - name: Publish meta-v2.json and meta.json
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add meta.json
+          git add meta-v2.json meta.json
           if git diff --cached --quiet; then
-            echo 'meta.json is unchanged.'
+            echo 'The summaries are unchanged.'
             exit 0
           fi
           git commit -m "Meta armies $(date -u '+%Y-%m-%d %H:%M') UTC"
