@@ -377,17 +377,44 @@ function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.floor((sorted.length - 1) / 2)];
 }
+var loadoutKey = (heroes) => heroes.map((h) => `${h.id}:${h.pet ?? ""}:${[...h.equipment].sort((a, b) => a - b).join("_")}`).sort().join("|");
+function variationHeroes(same) {
+  const byHero = /* @__PURE__ */ new Map();
+  for (const c of same) {
+    for (const h of c.army.heroes) {
+      const list = byHero.get(h.id) ?? [];
+      list.push(h);
+      byHero.set(h.id, list);
+    }
+  }
+  return [...byHero].filter(([, loadouts]) => loadouts.length >= same.length * REGULAR_SHARE).sort((a, b) => b[1].length - a[1].length || a[0] - b[0]).slice(0, HERO_SLOTS).map(([id, loadouts]) => {
+    const pets = loadouts.flatMap((l) => l.pet === null ? [] : [l.pet]);
+    const pairs = loadouts.flatMap((l) => l.equipment.length > 0 ? [[...l.equipment].sort((a, b) => a - b)] : []);
+    return {
+      id,
+      share: round(loadouts.length / same.length, SHARE_PLACES),
+      pet: mostCommon(pets, String) ?? null,
+      equipment: mostCommon(pairs, (ids) => ids.join("_")) ?? []
+    };
+  });
+}
 function summarizeKind(group, total, catalog) {
   const all = group.all;
   const n = all.length;
   const share = (part, whole) => round(part / whole, SHARE_PLACES);
-  const variations = byCount(all, (c) => c.armyKey).slice(0, VARIATIONS).map((same) => ({
-    code: mostCommon(same, (c) => c.battle.code).battle.code,
-    units: same[0].army.units,
-    spells: same[0].army.spells,
-    battles: same.length,
-    ...results(same)
-  }));
+  const variations = byCount(all, (c) => c.armyKey).slice(0, VARIATIONS).map((same) => {
+    const heroes2 = variationHeroes(same);
+    const loadout = loadoutKey(heroes2);
+    const exact = same.filter((c) => loadoutKey(c.army.heroes) === loadout);
+    return {
+      code: mostCommon(exact.length > 0 ? exact : same, (c) => c.battle.code).battle.code,
+      units: same[0].army.units,
+      spells: same[0].army.spells,
+      battles: same.length,
+      ...results(same),
+      heroes: heroes2
+    };
+  });
   const brought = /* @__PURE__ */ new Map();
   const add = (parts2, spell) => {
     const here = /* @__PURE__ */ new Map();
@@ -641,11 +668,12 @@ function readPublishedMeta(raw) {
 }
 var isNum = (v) => num(v) !== void 0;
 var isList = (v, each) => Array.isArray(v) && v.every(each);
+var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && (a.heroes === void 0 || isList(a.heroes, (h) => isRow(h) && isNum(h.id) && isNum(h.share) && (h.pet === null || isNum(h.pet)) && isNumbers(h.equipment)));
 function isKind(v) {
   if (!isRow(v) || typeof v.id !== "string" || !/^[\w-]+$/.test(v.id)) return false;
   if (!isNumbers(v.main) || v.main.length === 0 || !(v.siege === null || isNum(v.siege)) || !isNumbers(v.research)) return false;
   if (![v.battles, v.share, v.threeStarRate, v.avgStars, v.avgDestruction].every(isNum)) return false;
-  return isList(v.variations, (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum)) && isList(v.parts, (p) => isRow(p) && [p.id, p.share, p.typical].every(isNum)) && isList(
+  return isList(v.variations, isVariation) && isList(v.parts, (p) => isRow(p) && [p.id, p.share, p.typical].every(isNum)) && isList(
     v.heroes,
     (h) => isRow(h) && isNum(h.id) && isNum(h.share) && isList(h.pets, (p) => isRow(p) && isNum(p.id) && isNum(p.share)) && isList(h.equipment, (e) => isRow(e) && isNumbers(e.ids) && isNum(e.share))
   );
