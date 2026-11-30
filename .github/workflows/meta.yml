@@ -1,6 +1,7 @@
 # Goes to .github/workflows/meta.yml in kebas3/companion-meta.
-# Twice a day: reads every Legend League I player's battle log, adds the battles to those kept from
-# earlier runs (state/, in the Actions cache) and commits the summaries, meta-v2.json (what the app
+# Twice a day: reads every Legend League I player's battle log and those of about a thousand players
+# of each Town Hall from 12 to 19, adds the battles to those kept from earlier runs (state/, in the
+# Actions cache) and commits the summaries, meta-v2.json and meta-v2-th<Town Hall>.json (what the app
 # reads) and meta.json (version 1, for apps not yet updated), when they changed.
 name: Meta armies
 
@@ -20,7 +21,8 @@ concurrency:
 jobs:
   meta:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The job stops starting requests after 50 minutes and then sums up what it read.
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v7
 
@@ -47,11 +49,11 @@ jobs:
           path: state
           key: meta-state-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Publish meta-v2.json and meta.json
+      - name: Publish the summaries
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add meta-v2.json meta.json
+          git add meta-v2.json meta-v2-th*.json meta.json
           if git diff --cached --quiet; then
             echo 'The summaries are unchanged.'
             exit 0

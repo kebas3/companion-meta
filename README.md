@@ -1,19 +1,23 @@
 # companion-meta
 
-The meta armies for the Companion app: which armies Legend League I players attack with, summed up from their battle logs and published as [`meta-v2.json`](meta-v2.json), which the app and its website download, and [`meta.json`](meta.json), the same summary in the old format for app versions not yet updated. Nothing else is served from here.
+The meta armies for the Companion app: which armies Legend League I players, and players of each Town Hall from 12 to 19, attack with, summed up from their battle logs and published as [`meta-v2.json`](meta-v2.json) (Legend League I) and `meta-v2-th12.json` … `meta-v2-th19.json` (one per Town Hall), which the app and its website download, and [`meta.json`](meta.json), Legend League I's summary in the old format for app versions not yet updated. Nothing else is served from here.
 
 ## What it does
 
 A GitHub Actions workflow ([`.github/workflows/meta.yml`](.github/workflows/meta.yml)) runs twice a day (at 00:17 and 12:17 UTC, or by hand from the Actions tab):
 
 1. Lists Legend League I players: the global top 200 (the most the API lists) and the Legend League I players on every country's leaderboard (each country lists up to 200), each player once. That is every Legend League I player the API shows, about 7,500.
-2. Reads each player's battle log: their last 40 attacks and defences, about 2–3 days, with the army each attacker brought. The API keeps no more than that, which is why the job collects battles over time.
-3. Adds the battles to those kept from earlier runs (`state/battles.json.gz`, kept in the Actions cache, never committed). A battle is counted once however many logs or runs see it, and counts for 7 days after a run first saw it. If the cache is lost, collecting simply starts over.
-4. Sums the battles up by kind of army (main troops, super troops as themselves, plus the siege machine) and commits `meta-v2.json` and `meta.json` when they changed.
+2. Finds about 1,000 players of each Town Hall from 12 to 19: it searches every country's clans with at least 20 members (10 a page, up to 3 pages each), reads the clans' member lists in turns by country (every country's first clan, then every second, …) and takes members of a Town Hall until it has 1,000. It stops when every Town Hall has its players, or after 600 clans.
+3. Learns each player's Town Hall: from the member lists, and for Legend League I players not in them, from their profile. A Town Hall is kept for 7 days, so a later run looks up only players it hasn't learned in the last week.
+4. Reads each player's battle log: their last 40 attacks and defences, with the army each attacker brought. The API keeps no more than that, which is why the job collects battles over time.
+5. Adds the battles to those kept from earlier runs (`state/battles.json.gz`, kept in the Actions cache, never committed), with the attacker's Town Hall when the job knows it. A battle is counted once however many logs or runs see it, and counts for 7 days after a run first saw it. If the cache is lost, collecting simply starts over.
+6. Sums the battles up by kind of army (main troops, super troops as themselves, plus the siege machine) and commits the summaries when they changed.
 
-A run makes about 7,800 requests and takes a few minutes; it stops starting new requests after 40 minutes and publishes what it read.
+Legend League I's summary counts the legend and home village battles in Legend League I players' logs, attacks and defences, whatever the Town Hall. A Town Hall's summary counts only attacks whose attacker's Town Hall the job knows: a read player's own attacks, and their defences by players whose Town Hall it knows, in legend, ranked and home village battles.
 
-## meta-v2.json
+A run makes about 17,000 requests (7,800 for Legend League I, about 250 clan searches, up to 600 member lists, a few hundred profiles and 8,000 battle logs for the Town Halls) and takes several minutes; the first run, and one a week when the Town Halls learned then are due again, also look up about 7,500 Legend League I profiles (about 24,500 requests). It stops starting new requests after 50 minutes and publishes what it read.
+
+## meta-v2.json and the Town Halls' files
 
 ```jsonc
 {
@@ -24,9 +28,14 @@ A run makes about 7,800 requests and takes a few minutes; it stops starting new 
   "players": 7412,            // players whose battle log a run in the window read; the battles are by and against them
   "battles": 463293,          // battles counted, each once
   "other": 812,               // battles in armies too rare to show
-  "kinds": [ ... ]            // the kinds of army, most used first
+  "kinds": [ ... ],           // the kinds of army, most used first
+  "townHalls": [              // the Town Halls with a summary of their own (at least one kind), highest first
+    { "townHall": 19, "players": 1000, "battles": 151230 }
+  ]
 }
 ```
+
+`meta-v2-th<Town Hall>.json` has the same fields with `"townHall"` (the Town Hall its attacks are by) in place of `townHalls`; its `players` are the players of that Town Hall whose battle log a run in the window read, and its `battles` the attacks by players of that Town Hall. Apps before Town Halls read `meta-v2.json` as before and ignore `townHalls`; newer ones download `meta-v2.json` and only the Town Hall being looked at, so a view never needs more than two files.
 
 Each kind has:
 
@@ -37,7 +46,7 @@ Each kind has:
 - `heroes`: up to four, each with the `share` of its battles that bring it and its two most used `pets` and `equipment` pairs, their shares of the battles that bring that hero;
 - `research`: what to research for it.
 
-Shares and rates are rounded to 0.01%. Stars are against Legend League bases. The API gives no Town Hall level; Legend League I players are nearly all at the highest one.
+Shares and rates are rounded to 0.01%. Legend League I's stars are against Legend League bases; a Town Hall's are against the bases its players met, which can be other Town Halls'. Town Hall 19 exists, so Legend League I's summary is mostly Town Hall 19 armies.
 
 ## meta.json
 
@@ -45,7 +54,7 @@ Version 1, for app versions that read it: the same top-level fields with `"versi
 
 ## Data and credits
 
-- Battle logs and leaderboards: Supercell's official [Clash of Clans API](https://developer.clashofclans.com), read through [RoyaleAPI](https://royaleapi.com)'s proxy (`cocproxy.royaleapi.dev`).
+- Battle logs, leaderboards, clans and players: Supercell's official [Clash of Clans API](https://developer.clashofclans.com), read through [RoyaleAPI](https://royaleapi.com)'s proxy (`cocproxy.royaleapi.dev`).
 - Game data (troop sizes, names, ids): [ClashKing](https://assets.clashk.ing) (`static_data.json`).
 
 ## Setup
