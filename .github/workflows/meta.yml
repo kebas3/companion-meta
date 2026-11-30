@@ -1,0 +1,59 @@
+# Goes to .github/workflows/meta.yml in kebas3/companion-meta.
+# Twice a day: reads every Legend League I player's battle log, adds the battles to those kept from
+# earlier runs (state/, in the Actions cache) and commits the summary, meta.json, when it changed.
+name: Meta armies
+
+on:
+  schedule:
+    - cron: '17 */12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One run at a time, so each run builds on the battles the one before kept.
+concurrency:
+  group: meta
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # The newest kept battles; when there are none (first run, or the cache expired) the job starts over.
+      - name: Restore kept battles
+        uses: actions/cache/restore@v6
+        with:
+          path: state
+          key: meta-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: meta-state-
+
+      - name: Read battle logs and sum them up
+        run: node dist/job.mjs
+        env:
+          COC_API_KEY: ${{ secrets.COC_API_KEY }}
+
+      - name: Keep battles for the next run
+        uses: actions/cache/save@v6
+        with:
+          path: state
+          key: meta-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Publish meta.json
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add meta.json
+          if git diff --cached --quiet; then
+            echo 'meta.json is unchanged.'
+            exit 0
+          fi
+          git commit -m "Meta armies $(date -u '+%Y-%m-%d %H:%M') UTC"
+          git push
