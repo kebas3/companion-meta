@@ -38,7 +38,7 @@ Each archetype has its main troops and siege machine (game ids), its share of al
 ## Setup
 
 - The API key is the repository secret `COC_API_KEY`, created at developer.clashofclans.com for the proxy's IP, `45.79.218.79`. It is never in this repo or the job's output.
-- `dist/job.mjs` is built from the Companion app's source (`npm run meta-job:build` there); don't edit it here.
+- `dist/job.mjs` is built from the Companion app's source (`sh meta-job/build.sh` there); don't edit it here.
 - GitHub turns off scheduled workflows in a repo with no activity for 60 days; the job's own commits normally keep it active, otherwise turn it back on in the Actions tab.
 
 This material is unofficial and is not endorsed by Supercell. For more information see Supercell's Fan Content Policy: www.supercell.com/fan-content-policy.
