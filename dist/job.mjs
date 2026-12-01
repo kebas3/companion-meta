@@ -237,6 +237,15 @@ function leaderboardTags(body, tier) {
     (p) => isRow(p) && typeof p.tag === "string" && (tier === void 0 || isRow(p.leagueTier) && p.leagueTier.id === tier) ? [p.tag] : []
   );
 }
+function playerNames(body) {
+  const items = isRow(body) ? Array.isArray(body.items) ? body.items : [body] : [];
+  return items.flatMap((p) => {
+    if (!isRow(p) || typeof p.tag !== "string" || typeof p.name !== "string" || p.name.trim() === "") return [];
+    const trophies = num(p.trophies);
+    const league = isRow(p.leagueTier) ? num(p.leagueTier.id) : void 0;
+    return [[p.tag, { name: p.name, ...trophies !== void 0 ? { trophies } : {}, ...league !== void 0 ? { league } : {} }]];
+  });
+}
 function countryIds(body) {
   const items = isRow(body) && Array.isArray(body.items) ? body.items : [];
   return items.flatMap((l) => isRow(l) && l.isCountry === true && typeof l.id === "number" ? [l.id] : []);
@@ -269,6 +278,8 @@ var PART_SHARE = 0.05;
 var VARIATIONS = 5;
 var LOADOUTS = 2;
 var VS_MIN_BATTLES = 20;
+var TOP_PLAYER_ATTACKS = 8;
+var TOP_PLAYERS = 3;
 var OPPONENT_KEYS = ["-2", "-1", "0", "1", "2", "unknown"];
 var battleKey = (b) => [b.attacker, b.defender, b.stars, b.destruction, b.code].join("|");
 function countBattles(logs, townHallOf = () => 0) {
@@ -426,22 +437,42 @@ function variationHeroes(same) {
     };
   });
 }
-function summarizeKind(group, total, catalog, townHall) {
+function exactArmy(same) {
+  const heroes = variationHeroes(same);
+  const loadout = loadoutKey(heroes);
+  const exact = same.filter((c) => loadoutKey(c.army.heroes) === loadout);
+  return { code: mostCommon(exact.length > 0 ? exact : same, (c) => c.battle.code).battle.code, units: same[0].army.units, spells: same[0].army.spells, heroes };
+}
+function topPlayers(all, townHall, names) {
+  const byAttacker = /* @__PURE__ */ new Map();
+  for (const c of all) {
+    const own = byAttacker.get(c.battle.attacker);
+    if (own) own.push(c);
+    else byAttacker.set(c.battle.attacker, [c]);
+  }
+  const ranked = [...byAttacker].flatMap(([tag, own]) => {
+    const name = names.get(tag)?.name;
+    const rated = townHall === void 0 ? own : own.filter((c) => (c.battle.defTh ?? 0) >= townHall);
+    if (!name || rated.length < TOP_PLAYER_ATTACKS) return [];
+    const three = rated.filter((c) => c.battle.stars === 3).length;
+    return [{ tag, name, own, rated, low: wilson(three / rated.length, rated.length).low }];
+  });
+  ranked.sort((a, b) => b.low - a.low || b.rated.length - a.rated.length || (a.tag < b.tag ? -1 : 1));
+  return ranked.slice(0, TOP_PLAYERS).map(({ tag, name, own, rated }) => ({
+    name,
+    tag,
+    attacks: rated.length,
+    ...results(rated),
+    army: exactArmy(byCount(own, (c) => c.armyKey)[0])
+  }));
+}
+function summarizeKind(group, total, catalog, townHall, names) {
   const all = group.all;
   const n = all.length;
   const share = (part, whole) => round(part / whole, SHARE_PLACES);
   const variations = byCount(all, (c) => c.armyKey).slice(0, VARIATIONS).map((same) => {
-    const heroes2 = variationHeroes(same);
-    const loadout = loadoutKey(heroes2);
-    const exact = same.filter((c) => loadoutKey(c.army.heroes) === loadout);
-    const variation = {
-      code: mostCommon(exact.length > 0 ? exact : same, (c) => c.battle.code).battle.code,
-      units: same[0].army.units,
-      spells: same[0].army.spells,
-      battles: same.length,
-      ...results(same),
-      heroes: heroes2
-    };
+    const { code, units, spells, heroes: heroes2 } = exactArmy(same);
+    const variation = { code, units, spells, battles: same.length, ...results(same), heroes: heroes2 };
     if (townHall === void 0) return variation;
     const { avgDestruction: _, ...vs } = vsResults(same, townHall);
     return { ...variation, vsSameOrHigher: vs };
@@ -493,7 +524,9 @@ function summarizeKind(group, total, catalog, townHall) {
     heroes,
     research: regulars(armyUsage(all.map((c) => ({ attack: true, armyShareCode: c.battle.code })), catalog))
   };
-  return townHall === void 0 ? kind : { ...kind, vsSameOrHigher: vsResults(all, townHall) };
+  const withVs = townHall === void 0 ? kind : { ...kind, vsSameOrHigher: vsResults(all, townHall) };
+  const top = names ? topPlayers(all, townHall, names) : [];
+  return top.length > 0 ? { ...withVs, topPlayers: top } : withVs;
 }
 function groupBattles(battles, catalog, { minBattles = 15, minShare = 0.01, keepIncomplete = false }) {
   const all = battles.flatMap((b) => classify(b, catalog) ?? []);
@@ -538,7 +571,7 @@ function summarizeMeta(battles, players, catalog, fetchedAt, options = {}) {
 }
 function summarizeMetaV2(battles, players, catalog, fetchedAt, options = {}, townHall) {
   const { classified, total, other, incomplete, kept } = groupBattles(battles, catalog, options);
-  const kinds = kept.map((g) => summarizeKind(g, total, catalog, townHall)).sort(mostUsedFirst);
+  const kinds = kept.map((g) => summarizeKind(g, total, catalog, townHall, options.names)).sort(mostUsedFirst);
   if (townHall === void 0) return { fetchedAt, players, battles: total, other, incomplete, kinds };
   const opponents = { "-2": 0, "-1": 0, "0": 0, "1": 0, "2": 0, unknown: 0 };
   for (const { battle } of classified) {
@@ -555,8 +588,17 @@ var emptyHistory = () => ({
   clans: /* @__PURE__ */ new Map(),
   legendList: [],
   countries: [],
-  legendListAt: 0
+  legendListAt: 0,
+  names: /* @__PURE__ */ new Map()
 });
+function learnNames(names, found, read) {
+  const kept = /* @__PURE__ */ new Map();
+  for (const tag of read) {
+    const name = found.get(tag) ?? names.get(tag);
+    if (name) kept.set(tag, name);
+  }
+  return kept;
+}
 function fnv(text) {
   let hash = 2166136261;
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
@@ -686,19 +728,19 @@ function summarizeHistory(history, catalog, at, windowDays = WINDOW_DAYS, option
 }
 function summarizeHistoryV2(history, catalog, at, windowDays = WINDOW_DAYS, options) {
   const { battles, from, players } = inWindow(history, at, windowDays);
-  return { version: 2, ...summarizeMetaV2(battles, players, catalog, at, options), from, windowDays };
+  return { version: 2, ...summarizeMetaV2(battles, players, catalog, at, { names: history.names, ...options }), from, windowDays };
 }
 function summarizeTownHall(history, catalog, at, townHall, windowDays = WINDOW_DAYS, options) {
   const { battles, from, players } = inWindow(history, at, windowDays, townHall);
-  return { version: 2, townHall, ...summarizeMetaV2(battles, players, catalog, at, options, townHall), from, windowDays };
+  return { version: 2, townHall, ...summarizeMetaV2(battles, players, catalog, at, { names: history.names, ...options }, townHall), from, windowDays };
 }
 function townHallEntries(summaries) {
   return summaries.flatMap(
     ({ townHall, players, battles, kinds }) => townHall !== void 0 && kinds.length > 0 ? [{ townHall, players, battles }] : []
   );
 }
-var BATTLE_FIELDS = { 1: 8, 2: 10, 3: 11, 4: 11 };
-var PLAYER_FIELDS = { 1: 2, 2: 4, 3: 4, 4: 9 };
+var BATTLE_FIELDS = { 1: 8, 2: 10, 3: 11, 4: 11, 5: 11 };
+var PLAYER_FIELDS = { 1: 2, 2: 4, 3: 4, 4: 9, 5: 9 };
 function encodeHistory(history) {
   const lists = { reads: /* @__PURE__ */ new Map(), tags: /* @__PURE__ */ new Map(), codes: /* @__PURE__ */ new Map() };
   const index = (list, value) => {
@@ -744,8 +786,11 @@ function encodeHistory(history) {
   const clans = [];
   for (const [tag, last] of history.clans) clans.push(index(lists.tags, tag), index(lists.reads, last));
   const legendList = history.legendList.map((tag) => index(lists.tags, tag));
+  const nameList = /* @__PURE__ */ new Map();
+  const names = [];
+  for (const [tag, { name, trophies, league }] of history.names) names.push(index(lists.tags, tag), index(nameList, name), trophies ?? -1, league ?? -1);
   return {
-    version: 4,
+    version: 5,
     reads: [...lists.reads.keys()],
     tags: [...lists.tags.keys()],
     codes: [...lists.codes.keys()],
@@ -756,14 +801,16 @@ function encodeHistory(history) {
     clans,
     legendList,
     countries: history.countries,
-    legendListAt: history.legendListAt
+    legendListAt: history.legendListAt,
+    nameList: [...nameList.keys()],
+    names
   };
 }
 var isNumbers = (v) => Array.isArray(v) && v.every((x) => num(x) !== void 0);
 var isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
 var isTownHall = (th) => Number.isInteger(th) && th >= 0;
 function decodeHistory(raw) {
-  if (!isRow(raw) || ![1, 2, 3, 4].includes(raw.version)) return null;
+  if (!isRow(raw) || ![1, 2, 3, 4, 5].includes(raw.version)) return null;
   const version = raw.version;
   const battleFields = BATTLE_FIELDS[version];
   const playerFields = PLAYER_FIELDS[version];
@@ -771,7 +818,9 @@ function decodeHistory(raw) {
   const townHalls = version === 1 ? [] : raw.townHalls;
   const [panel, clans, legendList, countries, legendListAt] = version < 4 ? [[], [], [], [], 0] : [raw.panel, raw.clans, raw.legendList, raw.countries, raw.legendListAt];
   if (!isNumbers(reads) || !isStrings(tags) || !isStrings(codes) || !isNumbers(battles) || !isNumbers(players) || !isNumbers(townHalls)) return null;
+  const [nameList, names] = version < 5 ? [[], []] : [raw.nameList, raw.names];
   if (!isNumbers(panel) || !isNumbers(clans) || !isNumbers(legendList) || !isNumbers(countries) || typeof legendListAt !== "number") return null;
+  if (!isStrings(nameList) || !isNumbers(names) || names.length % 4 !== 0) return null;
   if (battles.length % battleFields !== 0 || players.length % playerFields !== 0 || townHalls.length % 3 !== 0) return null;
   if (panel.length % 3 !== 0 || clans.length % 2 !== 0) return null;
   const at = (list, i) => Number.isInteger(i) ? list[i] : void 0;
@@ -822,6 +871,13 @@ function decodeHistory(raw) {
     if (tag === void 0) return null;
     history.legendList.push(tag);
   }
+  for (let i = 0; i < names.length; i += 4) {
+    const tag = at(tags, names[i]);
+    const name = at(nameList, names[i + 1]);
+    if (tag === void 0 || name === void 0) return null;
+    const [trophies, league] = [names[i + 2], names[i + 3]];
+    history.names.set(tag, { name, ...trophies >= 0 ? { trophies } : {}, ...league >= 0 ? { league } : {} });
+  }
   return history;
 }
 var isParts = (v) => Array.isArray(v) && v.every((p) => isRow(p) && num(p.id) !== void 0 && num(p.count) !== void 0);
@@ -845,11 +901,14 @@ var isNum = (v) => num(v) !== void 0;
 var isList = (v, each) => Array.isArray(v) && v.every(each);
 var isRate = (v) => v === null || isNum(v);
 var isVs = (v, destruction) => v === void 0 || isRow(v) && isNum(v.battles) && isRate(v.threeStarRate) && isRate(v.avgStars) && (!destruction || isRate(v.avgDestruction));
-var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && isVs(a.vsSameOrHigher, false) && (a.heroes === void 0 || isList(a.heroes, (h) => isRow(h) && isNum(h.id) && isNum(h.share) && (h.pet === null || isNum(h.pet)) && isNumbers(h.equipment)));
+var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && isVs(a.vsSameOrHigher, false) && (a.heroes === void 0 || isList(a.heroes, isVariationHero));
+var isVariationHero = (h) => isRow(h) && isNum(h.id) && isNum(h.share) && (h.pet === null || isNum(h.pet)) && isNumbers(h.equipment);
+var isTopPlayer = (p) => isRow(p) && typeof p.name === "string" && typeof p.tag === "string" && [p.attacks, p.threeStarRate, p.avgStars].every(isNum) && isRow(p.army) && typeof p.army.code === "string" && isParts(p.army.units) && isParts(p.army.spells) && isList(p.army.heroes, isVariationHero);
 function isKind(v) {
   if (!isRow(v) || typeof v.id !== "string" || !/^[\w-]+$/.test(v.id)) return false;
   if (!isNumbers(v.main) || v.main.length === 0 || !(v.siege === null || isNum(v.siege)) || !isNumbers(v.research)) return false;
   if (![v.battles, v.share, v.threeStarRate, v.avgStars, v.avgDestruction].every(isNum) || !isVs(v.vsSameOrHigher, true)) return false;
+  if (v.topPlayers !== void 0 && !isList(v.topPlayers, isTopPlayer)) return false;
   return isList(v.variations, isVariation) && isList(v.parts, (p) => isRow(p) && [p.id, p.share, p.typical].every(isNum)) && isList(
     v.heroes,
     (h) => isRow(h) && isNum(h.id) && isNum(h.share) && isList(h.pets, (p) => isRow(p) && isNum(p.id) && isNum(p.share)) && isList(h.equipment, (e) => isRow(e) && isNumbers(e.ids) && isNum(e.share))
@@ -864,6 +923,13 @@ function readPublishedMetaV2(raw, townHall) {
   if (raw.opponents !== void 0 && !(isRow(raw.opponents) && OPPONENT_KEYS.every((key) => isNum(raw.opponents[key])))) return null;
   if (raw.incomplete !== void 0 && !isNum(raw.incomplete)) return null;
   return raw;
+}
+function wilson(rate, n) {
+  if (n <= 0) return { low: 0, high: 1 };
+  const z2 = 1.96 * 1.96;
+  const center = (rate + z2 / (2 * n)) / (1 + z2 / n);
+  const half = Math.sqrt(rate * (1 - rate) / n + z2 / (4 * n * n)) * (1.96 / (1 + z2 / n));
+  return { low: Math.max(0, center - half), high: Math.min(1, center + half) };
 }
 
 // src/core/meta-sample.ts
@@ -1004,6 +1070,11 @@ function option(name) {
 }
 var failures = /* @__PURE__ */ new Map();
 var requests = 0;
+var heard = /* @__PURE__ */ new Map();
+function hear(body) {
+  for (const [tag, name] of playerNames(body)) heard.set(tag, name);
+  return body;
+}
 async function getFromApi(path, key, deadline) {
   requests++;
   for (let attempt = 1; ; attempt++) {
@@ -1053,7 +1124,7 @@ async function readLegendList(get, history, at, started, deadline) {
     console.log(`${history.legendList.length} Legend League I players as listed ${Math.round((at - history.legendListAt) / 36e5)} h ago.`);
     return { legendList: history.legendList, countries: history.countries, legendListAt: history.legendListAt };
   }
-  const top = leaderboardTags(await get(`/locations/global/rankings/players?limit=${GLOBAL_PLAYERS}`));
+  const top = leaderboardTags(hear(await get(`/locations/global/rankings/players?limit=${GLOBAL_PLAYERS}`)));
   if (top.length === 0) {
     if (history.legendList.length === 0) throw new Fatal("The global leaderboard could not be read.");
     console.log("The global leaderboard could not be read; Legend League I as listed before.");
@@ -1062,7 +1133,7 @@ async function readLegendList(get, history, at, started, deadline) {
   const countries = countryIds(await get("/locations?limit=400"));
   const byCountry = countries.map(() => []);
   await inTurns(countries.length, deadline, async (i) => {
-    byCountry[i] = leaderboardTags(await get(`/locations/${countries[i]}/rankings/players?limit=200`), LEGEND_LEAGUE_I);
+    byCountry[i] = leaderboardTags(hear(await get(`/locations/${countries[i]}/rankings/players?limit=200`)), LEGEND_LEAGUE_I);
   });
   const legendList = samplePlayers(top, byCountry, SAMPLE_PLAYERS);
   console.log(`${legendList.length} Legend League I players: the global top ${top.length} and ${countries.length} countries' (${seconds(started)}).`);
@@ -1077,7 +1148,7 @@ async function readLogs(get, kept, at, started, deadline, walkOptions) {
     await inTurns(
       clans2.length,
       deadline,
-      async (i) => walk.members(clans2[i], await get(`/clans/${encodeURIComponent(clans2[i])}/members?limit=50`)),
+      async (i) => walk.members(clans2[i], hear(await get(`/clans/${encodeURIComponent(clans2[i])}/members?limit=50`))),
       () => walk.done()
     );
   };
@@ -1096,7 +1167,7 @@ async function readLogs(get, kept, at, started, deadline, walkOptions) {
   const learned = new Map(walk.learned);
   const lookups = townHallLookups(kept, [.../* @__PURE__ */ new Set([...legend, ...added.keys()])], learned, at);
   await inTurns(lookups.length, deadline, async (i) => {
-    const th = playerTownHall(await get(`/players/${encodeURIComponent(lookups[i])}`));
+    const th = playerTownHall(hear(await get(`/players/${encodeURIComponent(lookups[i])}`)));
     if (th > 0) learned.set(lookups[i], th);
   });
   const panel = refreshPanel({ ...kept, panel: added }, learned, at);
@@ -1199,7 +1270,8 @@ async function main() {
   const merged = mergeRun(run.history, run.logs, at, run.learned);
   const overflows = run.logs.filter((log) => merged.players.get(log.tag)?.overflow).length;
   console.log(`${overflows} battle logs read found ${OVERFLOW_NEW} or more new battles and may have missed some; they are read again sooner.`);
-  const history = await readDefenders(get, merged, at, started, deadline, defenderBudget);
+  const read = await readDefenders(get, merged, at, started, deadline, defenderBudget);
+  const history = { ...read, names: learnNames(kept.names, heard, read.players.keys()) };
   const meta = summarizeHistory(history, catalog, at);
   if (meta.battles === 0) throw new Fatal("The battles kept have no Legend League attacks; nothing published.");
   const byTownHall = TOWN_HALLS.map((th) => summarizeTownHall(history, catalog, at, th));
