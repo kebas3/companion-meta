@@ -256,6 +256,8 @@ var HERO_SLOTS = 4;
 var PART_SHARE = 0.05;
 var VARIATIONS = 5;
 var LOADOUTS = 2;
+var VS_MIN_BATTLES = 20;
+var OPPONENT_KEYS = ["-2", "-1", "0", "1", "2", "unknown"];
 var battleKey = (b) => [b.attacker, b.defender, b.stars, b.destruction, b.code].join("|");
 function countBattles(logs, townHallOf = () => 0) {
   const most = /* @__PURE__ */ new Map();
@@ -373,6 +375,11 @@ function results(battles) {
   }
   return { threeStarRate: round(three / battles.length, SHARE_PLACES), avgStars: round(stars / battles.length, 3) };
 }
+function vsResults(battles, townHall) {
+  const vs = battles.filter((c) => (c.battle.defTh ?? 0) >= townHall);
+  if (vs.length < VS_MIN_BATTLES) return { battles: vs.length, threeStarRate: null, avgStars: null, avgDestruction: null };
+  return { battles: vs.length, ...results(vs), avgDestruction: round(vs.reduce((a, c) => a + c.battle.destruction, 0) / vs.length, 2) };
+}
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.floor((sorted.length - 1) / 2)];
@@ -398,7 +405,7 @@ function variationHeroes(same) {
     };
   });
 }
-function summarizeKind(group, total, catalog) {
+function summarizeKind(group, total, catalog, townHall) {
   const all = group.all;
   const n = all.length;
   const share = (part, whole) => round(part / whole, SHARE_PLACES);
@@ -406,7 +413,7 @@ function summarizeKind(group, total, catalog) {
     const heroes2 = variationHeroes(same);
     const loadout = loadoutKey(heroes2);
     const exact = same.filter((c) => loadoutKey(c.army.heroes) === loadout);
-    return {
+    const variation = {
       code: mostCommon(exact.length > 0 ? exact : same, (c) => c.battle.code).battle.code,
       units: same[0].army.units,
       spells: same[0].army.spells,
@@ -414,6 +421,9 @@ function summarizeKind(group, total, catalog) {
       ...results(same),
       heroes: heroes2
     };
+    if (townHall === void 0) return variation;
+    const { avgDestruction: _, ...vs } = vsResults(same, townHall);
+    return { ...variation, vsSameOrHigher: vs };
   });
   const brought = /* @__PURE__ */ new Map();
   const add = (parts2, spell) => {
@@ -449,7 +459,7 @@ function summarizeKind(group, total, catalog) {
       equipment: byCount(pairs, (ids) => ids.join("_")).slice(0, LOADOUTS).map((same) => ({ ids: same[0], share: share(same.length, loadouts.length) }))
     };
   });
-  return {
+  const kind = {
     id: kindId(group.main, group.siege),
     main: group.main,
     siege: group.siege,
@@ -462,6 +472,7 @@ function summarizeKind(group, total, catalog) {
     heroes,
     research: regulars(armyUsage(all.map((c) => ({ attack: true, armyShareCode: c.battle.code })), catalog))
   };
+  return townHall === void 0 ? kind : { ...kind, vsSameOrHigher: vsResults(all, townHall) };
 }
 function groupBattles(battles, catalog, { minBattles = 15, minShare = 0.01 }) {
   const classified = battles.flatMap((b) => classify(b, catalog) ?? []);
@@ -493,7 +504,7 @@ function groupBattles(battles, catalog, { minBattles = 15, minShare = 0.01 }) {
     if (target) target.all.push(...small.own);
     else other += small.own.length;
   }
-  return { total, other, kept };
+  return { classified, total, other, kept };
 }
 var mostUsedFirst = (a, b) => b.battles - a.battles || b.threeStarRate - a.threeStarRate;
 function summarizeMeta(battles, players, catalog, fetchedAt, options = {}) {
@@ -501,10 +512,16 @@ function summarizeMeta(battles, players, catalog, fetchedAt, options = {}) {
   const archetypes = kept.map((g) => summarize(g, total, catalog)).sort(mostUsedFirst);
   return { fetchedAt, players, battles: total, other, archetypes };
 }
-function summarizeMetaV2(battles, players, catalog, fetchedAt, options = {}) {
-  const { total, other, kept } = groupBattles(battles, catalog, options);
-  const kinds = kept.map((g) => summarizeKind(g, total, catalog)).sort(mostUsedFirst);
-  return { fetchedAt, players, battles: total, other, kinds };
+function summarizeMetaV2(battles, players, catalog, fetchedAt, options = {}, townHall) {
+  const { classified, total, other, kept } = groupBattles(battles, catalog, options);
+  const kinds = kept.map((g) => summarizeKind(g, total, catalog, townHall)).sort(mostUsedFirst);
+  if (townHall === void 0) return { fetchedAt, players, battles: total, other, kinds };
+  const opponents = { "-2": 0, "-1": 0, "0": 0, "1": 0, "2": 0, unknown: 0 };
+  for (const { battle } of classified) {
+    const defTh = battle.defTh ?? 0;
+    opponents[defTh === 0 ? "unknown" : String(Math.max(-2, Math.min(2, defTh - townHall)))]++;
+  }
+  return { fetchedAt, players, battles: total, other, kinds, opponents };
 }
 var emptyHistory = () => ({ battles: /* @__PURE__ */ new Map(), players: /* @__PURE__ */ new Map(), townHalls: /* @__PURE__ */ new Map() });
 function knownTownHall(history, tag, at) {
@@ -513,6 +530,18 @@ function knownTownHall(history, tag, at) {
 }
 function townHallLookups(history, tags, learned, at) {
   return tags.filter((tag) => !learned.has(tag) && knownTownHall(history, tag, at) === 0);
+}
+var DEFENDER_LOOKUPS = 15e3;
+function defenderLookups(history, at, budget = DEFENDER_LOOKUPS, windowDays = WINDOW_DAYS) {
+  const cutoff = at - windowDays * DAY_MS;
+  const unknown = [...history.battles.values()].filter((k) => k.first > cutoff && k.th > 0 && k.defTh === 0);
+  unknown.sort((a, b) => b.last - a.last || b.first - a.first);
+  const tags = /* @__PURE__ */ new Set();
+  for (const { battle } of unknown) {
+    if (tags.size >= budget) break;
+    tags.add(battle.defender);
+  }
+  return [...tags];
 }
 function mergeRun(history, logs, at, learned = /* @__PURE__ */ new Map(), windowDays = WINDOW_DAYS) {
   const cutoff = at - windowDays * DAY_MS;
@@ -526,8 +555,13 @@ function mergeRun(history, logs, at, learned = /* @__PURE__ */ new Map(), window
     const kept = battles.get(key);
     battles.set(
       key,
-      kept ? { ...kept, n: Math.max(kept.n, n), last: at, th: th || kept.th, legend: kept.legend || legend } : { battle, n, first: at, last: at, th, legend }
+      kept ? { ...kept, n: Math.max(kept.n, n), last: at, th: th || kept.th, legend: kept.legend || legend } : { battle, n, first: at, last: at, th, defTh: 0, legend }
     );
+  }
+  for (const [key, kept] of battles) {
+    const th = kept.th || townHallOf(kept.battle.attacker);
+    const defTh = kept.defTh || townHallOf(kept.battle.defender);
+    if (th !== kept.th || defTh !== kept.defTh) battles.set(key, { ...kept, th, defTh });
   }
   const players = /* @__PURE__ */ new Map();
   for (const [tag, read] of history.players) if (read.last > cutoff) players.set(tag, read);
@@ -542,7 +576,8 @@ function inWindow(history, at, windowDays, townHall) {
   let from = at;
   for (const kept of history.battles.values()) {
     if (kept.first <= cutoff || (townHall === void 0 ? !kept.legend : kept.th !== townHall)) continue;
-    for (let i = 0; i < kept.n; i++) battles.push(kept.battle);
+    const battle = townHall === void 0 ? kept.battle : { ...kept.battle, defTh: kept.defTh };
+    for (let i = 0; i < kept.n; i++) battles.push(battle);
     from = Math.min(from, kept.first);
   }
   let players = 0;
@@ -561,15 +596,15 @@ function summarizeHistoryV2(history, catalog, at, windowDays = WINDOW_DAYS, opti
 }
 function summarizeTownHall(history, catalog, at, townHall, windowDays = WINDOW_DAYS, options) {
   const { battles, from, players } = inWindow(history, at, windowDays, townHall);
-  return { version: 2, townHall, ...summarizeMetaV2(battles, players, catalog, at, options), from, windowDays };
+  return { version: 2, townHall, ...summarizeMetaV2(battles, players, catalog, at, options, townHall), from, windowDays };
 }
 function townHallEntries(summaries) {
   return summaries.flatMap(
     ({ townHall, players, battles, kinds }) => townHall !== void 0 && kinds.length > 0 ? [{ townHall, players, battles }] : []
   );
 }
-var BATTLE_FIELDS = { 1: 8, 2: 10 };
-var PLAYER_FIELDS = { 1: 2, 2: 4 };
+var BATTLE_FIELDS = { 1: 8, 2: 10, 3: 11 };
+var PLAYER_FIELDS = { 1: 2, 2: 4, 3: 4 };
 function encodeHistory(history) {
   const lists = { reads: /* @__PURE__ */ new Map(), tags: /* @__PURE__ */ new Map(), codes: /* @__PURE__ */ new Map() };
   const index = (list, value) => {
@@ -578,7 +613,7 @@ function encodeHistory(history) {
     return i;
   };
   const battles = [];
-  for (const { battle: b, n, first, last, th, legend } of history.battles.values()) {
+  for (const { battle: b, n, first, last, th, legend, defTh } of history.battles.values()) {
     battles.push(
       index(lists.tags, b.attacker),
       index(lists.tags, b.defender),
@@ -589,7 +624,8 @@ function encodeHistory(history) {
       index(lists.reads, first),
       index(lists.reads, last),
       th,
-      legend ? 1 : 0
+      legend ? 1 : 0,
+      defTh
     );
   }
   const players = [];
@@ -599,7 +635,7 @@ function encodeHistory(history) {
   const townHalls = [];
   for (const [tag, { th, seen }] of history.townHalls) townHalls.push(index(lists.tags, tag), th, index(lists.reads, seen));
   return {
-    version: 2,
+    version: 3,
     reads: [...lists.reads.keys()],
     tags: [...lists.tags.keys()],
     codes: [...lists.codes.keys()],
@@ -612,7 +648,7 @@ var isNumbers = (v) => Array.isArray(v) && v.every((x) => num(x) !== void 0);
 var isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
 var isTownHall = (th) => Number.isInteger(th) && th >= 0;
 function decodeHistory(raw) {
-  if (!isRow(raw) || raw.version !== 1 && raw.version !== 2) return null;
+  if (!isRow(raw) || raw.version !== 1 && raw.version !== 2 && raw.version !== 3) return null;
   const version = raw.version;
   const battleFields = BATTLE_FIELDS[version];
   const playerFields = PLAYER_FIELDS[version];
@@ -623,14 +659,14 @@ function decodeHistory(raw) {
   const at = (list, i) => Number.isInteger(i) ? list[i] : void 0;
   const history = emptyHistory();
   for (let i = 0; i < battles.length; i += battleFields) {
-    const [attacker, defender, stars, destruction, code, n, first, last, th = 0, legend = 1] = battles.slice(i, i + battleFields);
+    const [attacker, defender, stars, destruction, code, n, first, last, th = 0, legend = 1, defTh = 0] = battles.slice(i, i + battleFields);
     const battle = { attacker: at(tags, attacker), defender: at(tags, defender), stars, destruction, code: at(codes, code) };
     const firstAt = at(reads, first);
     const lastAt = at(reads, last);
     if (battle.attacker === void 0 || battle.defender === void 0 || battle.code === void 0) return null;
     if (firstAt === void 0 || lastAt === void 0 || !Number.isInteger(n) || n < 1) return null;
-    if (!isTownHall(th) || legend !== 0 && legend !== 1) return null;
-    history.battles.set(battleKey(battle), { battle, n, first: firstAt, last: lastAt, th, legend: legend === 1 });
+    if (!isTownHall(th) || !isTownHall(defTh) || legend !== 0 && legend !== 1) return null;
+    history.battles.set(battleKey(battle), { battle, n, first: firstAt, last: lastAt, th, defTh, legend: legend === 1 });
   }
   for (let i = 0; i < players.length; i += playerFields) {
     const tag = at(tags, players[i]);
@@ -668,11 +704,13 @@ function readPublishedMeta(raw) {
 }
 var isNum = (v) => num(v) !== void 0;
 var isList = (v, each) => Array.isArray(v) && v.every(each);
-var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && (a.heroes === void 0 || isList(a.heroes, (h) => isRow(h) && isNum(h.id) && isNum(h.share) && (h.pet === null || isNum(h.pet)) && isNumbers(h.equipment)));
+var isRate = (v) => v === null || isNum(v);
+var isVs = (v, destruction) => v === void 0 || isRow(v) && isNum(v.battles) && isRate(v.threeStarRate) && isRate(v.avgStars) && (!destruction || isRate(v.avgDestruction));
+var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && isVs(a.vsSameOrHigher, false) && (a.heroes === void 0 || isList(a.heroes, (h) => isRow(h) && isNum(h.id) && isNum(h.share) && (h.pet === null || isNum(h.pet)) && isNumbers(h.equipment)));
 function isKind(v) {
   if (!isRow(v) || typeof v.id !== "string" || !/^[\w-]+$/.test(v.id)) return false;
   if (!isNumbers(v.main) || v.main.length === 0 || !(v.siege === null || isNum(v.siege)) || !isNumbers(v.research)) return false;
-  if (![v.battles, v.share, v.threeStarRate, v.avgStars, v.avgDestruction].every(isNum)) return false;
+  if (![v.battles, v.share, v.threeStarRate, v.avgStars, v.avgDestruction].every(isNum) || !isVs(v.vsSameOrHigher, true)) return false;
   return isList(v.variations, isVariation) && isList(v.parts, (p) => isRow(p) && [p.id, p.share, p.typical].every(isNum)) && isList(
     v.heroes,
     (h) => isRow(h) && isNum(h.id) && isNum(h.share) && isList(h.pets, (p) => isRow(p) && isNum(p.id) && isNum(p.share)) && isList(h.equipment, (e) => isRow(e) && isNumbers(e.ids) && isNum(e.share))
@@ -684,6 +722,7 @@ function readPublishedMetaV2(raw, townHall) {
   if (![raw.fetchedAt, raw.from, raw.windowDays, raw.players, raw.battles, raw.other].every(isNum)) return null;
   if (!isList(raw.kinds, isKind)) return null;
   if (raw.townHalls !== void 0 && !isList(raw.townHalls, isTownHallEntry)) return null;
+  if (raw.opponents !== void 0 && !(isRow(raw.opponents) && OPPONENT_KEYS.every((key) => isNum(raw.opponents[key])))) return null;
   return raw;
 }
 
@@ -890,6 +929,26 @@ async function readLogs(get, history, at, started, deadline, walkOptions) {
   );
   return { logs: read, learned };
 }
+async function readDefenders(get, history, at, started, deadline, budget) {
+  const tags = defenderLookups(history, at, budget);
+  const found = /* @__PURE__ */ new Map();
+  await inTurns(tags.length, deadline, async (i) => {
+    const th = playerTownHall(await get(`/players/${encodeURIComponent(tags[i])}`));
+    if (th > 0) found.set(tags[i], th);
+  });
+  const merged = mergeRun(history, [], at, found);
+  let known = 0;
+  let all = 0;
+  for (const kept of merged.battles.values()) {
+    if (kept.th === 0) continue;
+    all++;
+    if (kept.defTh > 0) known++;
+  }
+  console.log(
+    `Looked up ${tags.length} defenders' Town Halls (at most ${budget}), found ${found.size}; ${all > 0 ? Math.round(known / all * 100) : 0}% of ${all} Town Hall attacks kept have a known defender (${seconds(started)}).`
+  );
+  return merged;
+}
 async function loadHistory(path) {
   let raw;
   try {
@@ -927,6 +986,7 @@ async function main() {
   let get;
   let at = started;
   let walkOptions = WALK;
+  let defenderBudget = DEFENDER_LOOKUPS;
   if (fixturePath) {
     const fixture = JSON.parse(await readFile(fixturePath, "utf8"));
     if (!isRow(fixture) || !isRow(fixture.api)) throw new Fatal('The fixture needs "catalog" (game data) and "api" (answers by request path).');
@@ -934,6 +994,7 @@ async function main() {
     get = getFromFixture(fixture.api);
     if (typeof fixture.at === "number") at = fixture.at;
     if (isRow(fixture.walk)) walkOptions = { ...WALK, ...fixture.walk };
+    if (typeof fixture.defenderLookups === "number") defenderBudget = fixture.defenderLookups;
     console.log(`Dry run: answers from ${fixturePath}.`);
   } else {
     const key = process.env.COC_API_KEY?.trim();
@@ -947,7 +1008,7 @@ async function main() {
   const kept = await loadHistory(statePath);
   const { logs, learned } = await readLogs(get, kept, at, started, deadline, walkOptions);
   if (logs.length === 0) throw new Fatal("No battle log could be read.");
-  const history = mergeRun(kept, logs, at, learned);
+  const history = await readDefenders(get, mergeRun(kept, logs, at, learned), at, started, deadline, defenderBudget);
   const meta = summarizeHistory(history, catalog, at);
   if (meta.battles === 0) throw new Fatal("The battles kept have no Legend League attacks; nothing published.");
   const byTownHall = TOWN_HALLS.map((th) => summarizeTownHall(history, catalog, at, th));
@@ -968,7 +1029,7 @@ async function main() {
     console.log(`Town Hall ${th}: ${summary.battles} attacks by ${summary.players} players in ${summary.kinds.length} kinds of army (${name} ${kb(thJson)}).`);
   }
   console.log(
-    `Kept ${history.battles.size} battles and ${history.townHalls.size} players' Town Halls (${kb(state)}). Published ${meta.battles} Legend League I battles by and against ${meta.players} players in ${meta.archetypes.length} kinds of army (meta.json ${kb(json)}, meta-v2.json ${kb(jsonV2)}, ${seconds(started)}).`
+    `Kept ${history.battles.size} battles and ${history.townHalls.size} players' Town Halls (${kb(state)}) after ${requests} requests. Published ${meta.battles} Legend League I battles by and against ${meta.players} players in ${meta.archetypes.length} kinds of army (meta.json ${kb(json)}, meta-v2.json ${kb(jsonV2)}, ${seconds(started)}).`
   );
 }
 main().catch((error) => {
