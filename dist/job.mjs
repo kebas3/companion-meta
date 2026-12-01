@@ -260,6 +260,9 @@ function readBattleLog(body) {
 var LEGEND_TYPES = { legend: true, homeVillage: true };
 var TOWN_HALL_TYPES = { legend: true, homeVillage: true, ranked: true };
 var MAIN_SHARE = 0.25;
+var FULL_ARMY_FILL = 0.75;
+var SPELL_FREE_FILL = 0.9;
+var FULL_ARMY_PERCENTILE = 0.9;
 var MAX_MAIN = 3;
 var HERO_SLOTS = 4;
 var PART_SHARE = 0.05;
@@ -309,10 +312,19 @@ function classify(battle, catalog) {
     else space.set(id, (space.get(id) ?? 0) + count * (item?.housing ?? 1));
   }
   siege ??= army.clanUnits.find((u) => catalog.items.get(u.id)?.siege)?.id ?? null;
-  const total = [...space.values()].reduce((a, b) => a + b, 0);
-  if (total === 0) return null;
-  const main2 = [...space].sort((a, b) => b[1] - a[1] || a[0] - b[0]).filter(([, s], i) => i === 0 || s >= total * MAIN_SHARE).slice(0, MAX_MAIN).map(([id]) => id);
-  return { battle, army, main: main2, siege, space, armyKey: `${partsKey(army.units)}|${partsKey(army.spells)}` };
+  const housing = [...space.values()].reduce((a, b) => a + b, 0);
+  if (housing === 0) return null;
+  const spellHousing = army.spells.reduce((a, { id, count }) => a + count * (catalog.items.get(id)?.housing ?? 1), 0);
+  const main2 = [...space].sort((a, b) => b[1] - a[1] || a[0] - b[0]).filter(([, s], i) => i === 0 || s >= housing * MAIN_SHARE).slice(0, MAX_MAIN).map(([id]) => id);
+  return { battle, army, main: main2, siege, space, housing, spellHousing, armyKey: `${partsKey(army.units)}|${partsKey(army.spells)}` };
+}
+function isRealAttack({ troops, spells }, capacity) {
+  return troops >= capacity * FULL_ARMY_FILL && (spells > 0 || troops >= capacity * SPELL_FREE_FILL);
+}
+function fullArmy(battles) {
+  if (battles.length === 0) return 0;
+  const sorted = battles.map((c) => c.housing).sort((a, b) => a - b);
+  return sorted[Math.ceil(FULL_ARMY_PERCENTILE * sorted.length) - 1];
 }
 var kindId = (main2, siege) => `${[...main2].sort((a, b) => a - b).join("-")}${siege === null ? "" : `_${siege}`}`;
 function closeness(a, b) {
@@ -483,9 +495,12 @@ function summarizeKind(group, total, catalog, townHall) {
   };
   return townHall === void 0 ? kind : { ...kind, vsSameOrHigher: vsResults(all, townHall) };
 }
-function groupBattles(battles, catalog, { minBattles = 15, minShare = 0.01 }) {
-  const classified = battles.flatMap((b) => classify(b, catalog) ?? []);
+function groupBattles(battles, catalog, { minBattles = 15, minShare = 0.01, keepIncomplete = false }) {
+  const all = battles.flatMap((b) => classify(b, catalog) ?? []);
+  const capacity = fullArmy(all);
+  const classified = keepIncomplete ? all : all.filter((c) => isRealAttack({ troops: c.housing, spells: c.spellHousing }, capacity));
   const total = classified.length;
+  const incomplete = battles.length - total;
   const groups = /* @__PURE__ */ new Map();
   for (const c of classified) {
     const key = kindId(c.main, c.siege);
@@ -513,7 +528,7 @@ function groupBattles(battles, catalog, { minBattles = 15, minShare = 0.01 }) {
     if (target) target.all.push(...small.own);
     else other += small.own.length;
   }
-  return { classified, total, other, kept };
+  return { classified, total, other, incomplete, kept };
 }
 var mostUsedFirst = (a, b) => b.battles - a.battles || b.threeStarRate - a.threeStarRate;
 function summarizeMeta(battles, players, catalog, fetchedAt, options = {}) {
@@ -522,15 +537,15 @@ function summarizeMeta(battles, players, catalog, fetchedAt, options = {}) {
   return { fetchedAt, players, battles: total, other, archetypes };
 }
 function summarizeMetaV2(battles, players, catalog, fetchedAt, options = {}, townHall) {
-  const { classified, total, other, kept } = groupBattles(battles, catalog, options);
+  const { classified, total, other, incomplete, kept } = groupBattles(battles, catalog, options);
   const kinds = kept.map((g) => summarizeKind(g, total, catalog, townHall)).sort(mostUsedFirst);
-  if (townHall === void 0) return { fetchedAt, players, battles: total, other, kinds };
+  if (townHall === void 0) return { fetchedAt, players, battles: total, other, incomplete, kinds };
   const opponents = { "-2": 0, "-1": 0, "0": 0, "1": 0, "2": 0, unknown: 0 };
   for (const { battle } of classified) {
     const defTh = battle.defTh ?? 0;
     opponents[defTh === 0 ? "unknown" : String(Math.max(-2, Math.min(2, defTh - townHall)))]++;
   }
-  return { fetchedAt, players, battles: total, other, kinds, opponents };
+  return { fetchedAt, players, battles: total, other, incomplete, kinds, opponents };
 }
 var emptyHistory = () => ({
   battles: /* @__PURE__ */ new Map(),
@@ -847,6 +862,7 @@ function readPublishedMetaV2(raw, townHall) {
   if (!isList(raw.kinds, isKind)) return null;
   if (raw.townHalls !== void 0 && !isList(raw.townHalls, isTownHallEntry)) return null;
   if (raw.opponents !== void 0 && !(isRow(raw.opponents) && OPPONENT_KEYS.every((key) => isNum(raw.opponents[key])))) return null;
+  if (raw.incomplete !== void 0 && !isNum(raw.incomplete)) return null;
   return raw;
 }
 
