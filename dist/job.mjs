@@ -4,6 +4,18 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 
+// src/i18n.ts
+var current = "en";
+var tables = {};
+function fill(text, vars) {
+  if (!vars) return text;
+  return text.replace(/\{(\w+)\}/g, (whole, name) => name in vars ? String(vars[name]) : whole);
+}
+function t(en, vars) {
+  const entry = current === "en" ? void 0 : tables[current]?.[en];
+  return fill(typeof entry === "string" ? entry : entry?.other ?? en, vars);
+}
+
 // src/core/json.ts
 var isRow = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var num = (v) => typeof v === "number" && Number.isFinite(v) ? v : void 0;
@@ -15,6 +27,8 @@ var TOWN_HALL_ID = 1000001;
 var LABORATORY_ID = 1000007;
 var PET_HOUSE_ID = 1000068;
 var HERO_HALL_ID = 1000071;
+var BUILDER_HALL_ID = 1000034;
+var STAR_LABORATORY_ID = 1000046;
 var SOURCE_KEYS = [
   ["buildings", "building", false],
   ["traps", "trap", false],
@@ -29,14 +43,17 @@ var SOURCE_KEYS = [
   ["helpers", "helper", false]
 ];
 function indexCatalog(raw, fetchedAt) {
-  if (!isRow(raw)) throw new Error("Game data is not a JSON object.");
+  if (!isRow(raw)) throw new Error(t("Game data is not a JSON object."));
   const items = /* @__PURE__ */ new Map();
   const townHallUnlocks = /* @__PURE__ */ new Map();
+  const builderHallUnlocks = /* @__PURE__ */ new Map();
   const crafted = [];
   for (const [key, category, rowCostsNextStep, requirement] of SOURCE_KEYS) {
     for (const src of rowsOf(raw[key])) {
       const id = num(src._id);
       if (id === void 0 || typeof src.name !== "string") continue;
+      const village = typeof src.village === "string" ? src.village : "home";
+      const requiresId = requirement && (village === "builderBase" && requirement[1] === LABORATORY_ID ? STAR_LABORATORY_ID : requirement[1]);
       const levels = [];
       for (const lv of rowsOf(src.levels)) {
         const level = num(lv.level);
@@ -48,12 +65,13 @@ function indexCatalog(raw, fetchedAt) {
           requiredTownHall: num(lv.required_townhall) ?? null,
           time: num(rowCostsNextStep ? lv.upgrade_time : lv.build_time) ?? 0,
           cost: num(rowCostsNextStep ? lv.upgrade_cost : lv.build_cost) ?? 0,
-          ...requirement && requiredLevel ? { requires: { id: requirement[1], level: requiredLevel } } : {},
+          ...requirement && requiresId && requiredLevel ? { requires: { id: requiresId, level: requiredLevel } } : {},
           ...ore ? { ore: { shiny: num(ore.shiny_ore) ?? 0, glowy: num(ore.glowy_ore) ?? 0, starry: num(ore.starry_ore) ?? 0 } } : {},
           ...isRow(lv.supercharge) ? { supercharge: readSupercharge(lv.supercharge) } : {}
         });
-        if (id === TOWN_HALL_ID) {
-          townHallUnlocks.set(
+        const unlocksOf = id === TOWN_HALL_ID ? townHallUnlocks : id === BUILDER_HALL_ID ? builderHallUnlocks : void 0;
+        if (unlocksOf) {
+          unlocksOf.set(
             level,
             rowsOf(lv.unlocks).flatMap((u) => {
               const uid = num(u._id);
@@ -96,7 +114,7 @@ function indexCatalog(raw, fetchedAt) {
         id,
         name: src.name,
         category,
-        village: typeof src.village === "string" ? src.village : "home",
+        village,
         resource: typeof src.upgrade_resource === "string" ? src.upgrade_resource : null,
         rowCostsNextStep,
         levels,
@@ -108,8 +126,8 @@ function indexCatalog(raw, fetchedAt) {
       });
     }
   }
-  if (!items.has(TOWN_HALL_ID)) throw new Error("Game data has no Town Hall entry; the format may have changed.");
-  return { items, townHallUnlocks, crafted, fetchedAt };
+  if (!items.has(TOWN_HALL_ID)) throw new Error(t("Game data has no Town Hall entry; the format may have changed."));
+  return { items, townHallUnlocks, builderHallUnlocks, crafted, fetchedAt };
 }
 function readBuildRows(raw) {
   const rows = [];
@@ -156,6 +174,7 @@ function readCode(text) {
     units: parts("u", TROOP_BASE),
     spells: parts("s", SPELL_BASE),
     clanUnits: parts("i", TROOP_BASE),
+    clanSpells: parts("d", SPELL_BASE),
     heroes: (heroes?.[1].split("-") ?? []).flatMap((part) => {
       const m = /^(\d+)(?:m\d+)?(?:p(\d+))?(?:e(\d+(?:_\d+)*))?$/.exec(part);
       if (!m) return [];
@@ -437,11 +456,16 @@ function variationHeroes(same) {
     };
   });
 }
+var ccKey = (c) => `${partsKey(c.army.clanUnits)}|${partsKey(c.army.clanSpells)}`;
 function exactArmy(same) {
   const heroes = variationHeroes(same);
   const loadout = loadoutKey(heroes);
+  const usualCc = byCount(same, ccKey)[0];
+  const cc = { units: usualCc[0].army.clanUnits, spells: usualCc[0].army.clanSpells, share: round(usualCc.length / same.length, SHARE_PLACES) };
   const exact = same.filter((c) => loadoutKey(c.army.heroes) === loadout);
-  return { code: mostCommon(exact.length > 0 ? exact : same, (c) => c.battle.code).battle.code, units: same[0].army.units, spells: same[0].army.spells, heroes };
+  const withCc = exact.filter((c) => ccKey(c) === ccKey(usualCc[0]));
+  const from = withCc.length > 0 ? withCc : exact.length > 0 ? exact : same;
+  return { code: mostCommon(from, (c) => c.battle.code).battle.code, units: same[0].army.units, spells: same[0].army.spells, heroes, cc };
 }
 var TOP_CANDIDATES = 6;
 function rankPlayers(all, townHall) {
@@ -476,28 +500,38 @@ function summarizeKind(group, total, catalog, townHall, names) {
   const n = all.length;
   const share = (part, whole) => round(part / whole, SHARE_PLACES);
   const variations = byCount(all, (c) => c.armyKey).slice(0, VARIATIONS).map((same) => {
-    const { code, units, spells, heroes: heroes2 } = exactArmy(same);
-    const variation = { code, units, spells, battles: same.length, ...results(same), heroes: heroes2 };
+    const { code, units, spells, heroes: heroes2, cc: cc2 } = exactArmy(same);
+    const variation = { code, units, spells, battles: same.length, ...results(same), heroes: heroes2, cc: cc2 };
     if (townHall === void 0) return variation;
     const { avgDestruction: _, ...vs } = vsResults(same, townHall);
     return { ...variation, vsSameOrHigher: vs };
   });
-  const brought = /* @__PURE__ */ new Map();
-  const add = (parts2, spell) => {
-    const here = /* @__PURE__ */ new Map();
-    for (const { id, count } of parts2) here.set(id, (here.get(id) ?? 0) + count);
-    for (const [id, count] of here) {
-      const entry = brought.get(id) ?? { spell, counts: [] };
-      entry.counts.push(count);
-      brought.set(id, entry);
+  const brought = (troops, spells) => {
+    const counts = /* @__PURE__ */ new Map();
+    const add = (parts2, spell) => {
+      const here = /* @__PURE__ */ new Map();
+      for (const { id, count } of parts2) here.set(id, (here.get(id) ?? 0) + count);
+      for (const [id, count] of here) {
+        const entry = counts.get(id) ?? { spell, counts: [] };
+        entry.counts.push(count);
+        counts.set(id, entry);
+      }
+    };
+    for (const c of all) {
+      add(troops(c), false);
+      add(spells(c), true);
     }
+    return [...counts].filter(([, p]) => p.counts.length >= n * PART_SHARE).sort(([idA, a], [idB, b]) => Number(a.spell) - Number(b.spell) || b.counts.length - a.counts.length || idA - idB).map(([id, p]) => ({ id, share: share(p.counts.length, n), typical: median(p.counts) }));
   };
-  for (const c of all) {
-    const clanSiege = c.siege !== null && !c.army.units.some((u) => u.id === c.siege) ? c.army.clanUnits.filter((u) => u.id === c.siege) : [];
-    add([...c.army.units, ...clanSiege], false);
-    add(c.army.spells, true);
-  }
-  const parts = [...brought].filter(([, p]) => p.counts.length >= n * PART_SHARE).sort(([idA, a], [idB, b]) => Number(a.spell) - Number(b.spell) || b.counts.length - a.counts.length || idA - idB).map(([id, p]) => ({ id, share: share(p.counts.length, n), typical: median(p.counts) }));
+  const parts = brought(
+    // A siege machine from the Clan Castle sets the kind as one of its own does, so it is listed with it.
+    (c) => [...c.army.units, ...c.siege !== null && !c.army.units.some((u) => u.id === c.siege) ? c.army.clanUnits.filter((u) => u.id === c.siege) : []],
+    (c) => c.army.spells
+  );
+  const cc = brought(
+    (c) => c.army.clanUnits,
+    (c) => c.army.clanSpells
+  );
   const byHero = /* @__PURE__ */ new Map();
   for (const c of all) {
     for (const h of c.army.heroes) {
@@ -526,6 +560,7 @@ function summarizeKind(group, total, catalog, townHall, names) {
     avgDestruction: round(all.reduce((a, c) => a + c.battle.destruction, 0) / n, 2),
     variations,
     parts,
+    cc,
     heroes,
     research: regulars(armyUsage(all.map((c) => ({ attack: true, armyShareCode: c.battle.code })), catalog))
   };
@@ -927,15 +962,18 @@ var isNum = (v) => num(v) !== void 0;
 var isList = (v, each) => Array.isArray(v) && v.every(each);
 var isRate = (v) => v === null || isNum(v);
 var isVs = (v, destruction) => v === void 0 || isRow(v) && isNum(v.battles) && isRate(v.threeStarRate) && isRate(v.avgStars) && (!destruction || isRate(v.avgDestruction));
-var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && isVs(a.vsSameOrHigher, false) && (a.heroes === void 0 || isList(a.heroes, isVariationHero));
+var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && isVs(a.vsSameOrHigher, false) && (a.heroes === void 0 || isList(a.heroes, isVariationHero)) && (a.cc === void 0 || isClanCastle(a.cc));
 var isVariationHero = (h) => isRow(h) && isNum(h.id) && isNum(h.share) && (h.pet === null || isNum(h.pet)) && isNumbers(h.equipment);
-var isTopPlayer = (p) => isRow(p) && typeof p.name === "string" && typeof p.tag === "string" && [p.attacks, p.threeStarRate, p.avgStars].every(isNum) && isRow(p.army) && typeof p.army.code === "string" && isParts(p.army.units) && isParts(p.army.spells) && isList(p.army.heroes, isVariationHero);
+var isClanCastle = (v) => isRow(v) && isParts(v.units) && isParts(v.spells) && isNum(v.share);
+var isPart = (p) => isRow(p) && [p.id, p.share, p.typical].every(isNum);
+var isTopPlayer = (p) => isRow(p) && typeof p.name === "string" && typeof p.tag === "string" && [p.attacks, p.threeStarRate, p.avgStars].every(isNum) && isRow(p.army) && typeof p.army.code === "string" && isParts(p.army.units) && isParts(p.army.spells) && isList(p.army.heroes, isVariationHero) && (p.army.cc === void 0 || isClanCastle(p.army.cc));
 function isKind(v) {
   if (!isRow(v) || typeof v.id !== "string" || !/^[\w-]+$/.test(v.id)) return false;
   if (!isNumbers(v.main) || v.main.length === 0 || !(v.siege === null || isNum(v.siege)) || !isNumbers(v.research)) return false;
   if (![v.battles, v.share, v.threeStarRate, v.avgStars, v.avgDestruction].every(isNum) || !isVs(v.vsSameOrHigher, true)) return false;
   if (v.topPlayers !== void 0 && !isList(v.topPlayers, isTopPlayer)) return false;
-  return isList(v.variations, isVariation) && isList(v.parts, (p) => isRow(p) && [p.id, p.share, p.typical].every(isNum)) && isList(
+  if (v.cc !== void 0 && !isList(v.cc, isPart)) return false;
+  return isList(v.variations, isVariation) && isList(v.parts, isPart) && isList(
     v.heroes,
     (h) => isRow(h) && isNum(h.id) && isNum(h.share) && isList(h.pets, (p) => isRow(p) && isNum(p.id) && isNum(p.share)) && isList(h.equipment, (e) => isRow(e) && isNumbers(e.ids) && isNum(e.share))
   );
