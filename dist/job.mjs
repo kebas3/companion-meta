@@ -532,6 +532,7 @@ function summarizeKind(group, total, catalog, townHall, names) {
     (c) => c.army.clanUnits,
     (c) => c.army.clanSpells
   );
+  const ccEmpty = share(all.filter((c) => c.army.clanUnits.length === 0 && c.army.clanSpells.length === 0).length, n);
   const byHero = /* @__PURE__ */ new Map();
   for (const c of all) {
     for (const h of c.army.heroes) {
@@ -561,6 +562,7 @@ function summarizeKind(group, total, catalog, townHall, names) {
     variations,
     parts,
     cc,
+    ccEmpty,
     heroes,
     research: regulars(armyUsage(all.map((c) => ({ attack: true, armyShareCode: c.battle.code })), catalog))
   };
@@ -973,6 +975,7 @@ function isKind(v) {
   if (![v.battles, v.share, v.threeStarRate, v.avgStars, v.avgDestruction].every(isNum) || !isVs(v.vsSameOrHigher, true)) return false;
   if (v.topPlayers !== void 0 && !isList(v.topPlayers, isTopPlayer)) return false;
   if (v.cc !== void 0 && !isList(v.cc, isPart)) return false;
+  if (v.ccEmpty !== void 0 && !isNum(v.ccEmpty)) return false;
   return isList(v.variations, isVariation) && isList(v.parts, isPart) && isList(
     v.heroes,
     (h) => isRow(h) && isNum(h.id) && isNum(h.share) && isList(h.pets, (p) => isRow(p) && isNum(p.id) && isNum(p.share)) && isList(h.equipment, (e) => isRow(e) && isNumbers(e.ids) && isNum(e.share))
