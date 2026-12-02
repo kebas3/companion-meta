@@ -457,15 +457,30 @@ function variationHeroes(same) {
   });
 }
 var ccKey = (c) => `${partsKey(c.army.clanUnits)}|${partsKey(c.army.clanSpells)}`;
+var emptyCc = (c) => c.army.clanUnits.length === 0 && c.army.clanSpells.length === 0;
 function exactArmy(same) {
   const heroes = variationHeroes(same);
   const loadout = loadoutKey(heroes);
+  const exact = same.filter((c) => loadoutKey(c.army.heroes) === loadout);
+  const codeWith = (cc2, fallback) => {
+    const withCc = exact.filter((c) => ccKey(c) === ccKey(cc2));
+    return mostCommon(withCc.length > 0 ? withCc : fallback, (c) => c.battle.code).battle.code;
+  };
   const usualCc = byCount(same, ccKey)[0];
   const cc = { units: usualCc[0].army.clanUnits, spells: usualCc[0].army.clanSpells, share: round(usualCc.length / same.length, SHARE_PLACES) };
-  const exact = same.filter((c) => loadoutKey(c.army.heroes) === loadout);
-  const withCc = exact.filter((c) => ccKey(c) === ccKey(usualCc[0]));
-  const from = withCc.length > 0 ? withCc : exact.length > 0 ? exact : same;
-  return { code: mostCommon(from, (c) => c.battle.code).battle.code, units: same[0].army.units, spells: same[0].army.spells, heroes, cc };
+  const code = codeWith(usualCc[0], exact.length > 0 ? exact : same);
+  const army = { code, units: same[0].army.units, spells: same[0].army.spells, heroes, cc };
+  const filled = same.filter((c) => !emptyCc(c));
+  if (!emptyCc(usualCc[0]) || filled.length === 0) return army;
+  const usualFilled = byCount(filled, ccKey)[0];
+  const ccFilled = {
+    units: usualFilled[0].army.clanUnits,
+    spells: usualFilled[0].army.clanSpells,
+    share: round(usualFilled.length / filled.length, SHARE_PLACES),
+    filled: round(filled.length / same.length, SHARE_PLACES),
+    code: codeWith(usualFilled[0], usualFilled)
+  };
+  return { ...army, ccFilled };
 }
 var TOP_CANDIDATES = 6;
 function rankPlayers(all, townHall) {
@@ -500,13 +515,13 @@ function summarizeKind(group, total, catalog, townHall, names) {
   const n = all.length;
   const share = (part, whole) => round(part / whole, SHARE_PLACES);
   const variations = byCount(all, (c) => c.armyKey).slice(0, VARIATIONS).map((same) => {
-    const { code, units, spells, heroes: heroes2, cc: cc2 } = exactArmy(same);
-    const variation = { code, units, spells, battles: same.length, ...results(same), heroes: heroes2, cc: cc2 };
+    const { code, units, spells, heroes: heroes2, cc: cc2, ccFilled } = exactArmy(same);
+    const variation = { code, units, spells, battles: same.length, ...results(same), heroes: heroes2, cc: cc2, ...ccFilled && { ccFilled } };
     if (townHall === void 0) return variation;
     const { avgDestruction: _, ...vs } = vsResults(same, townHall);
     return { ...variation, vsSameOrHigher: vs };
   });
-  const brought = (troops, spells) => {
+  const brought = (these, troops, spells) => {
     const counts = /* @__PURE__ */ new Map();
     const add = (parts2, spell) => {
       const here = /* @__PURE__ */ new Map();
@@ -517,22 +532,24 @@ function summarizeKind(group, total, catalog, townHall, names) {
         counts.set(id, entry);
       }
     };
-    for (const c of all) {
+    for (const c of these) {
       add(troops(c), false);
       add(spells(c), true);
     }
-    return [...counts].filter(([, p]) => p.counts.length >= n * PART_SHARE).sort(([idA, a], [idB, b]) => Number(a.spell) - Number(b.spell) || b.counts.length - a.counts.length || idA - idB).map(([id, p]) => ({ id, share: share(p.counts.length, n), typical: median(p.counts) }));
+    return [...counts].filter(([, p]) => p.counts.length >= these.length * PART_SHARE).sort(([idA, a], [idB, b]) => Number(a.spell) - Number(b.spell) || b.counts.length - a.counts.length || idA - idB).map(([id, p]) => ({ id, share: share(p.counts.length, these.length), typical: median(p.counts) }));
   };
   const parts = brought(
+    all,
     // A siege machine from the Clan Castle sets the kind as one of its own does, so it is listed with it.
     (c) => [...c.army.units, ...c.siege !== null && !c.army.units.some((u) => u.id === c.siege) ? c.army.clanUnits.filter((u) => u.id === c.siege) : []],
     (c) => c.army.spells
   );
-  const cc = brought(
-    (c) => c.army.clanUnits,
-    (c) => c.army.clanSpells
-  );
-  const ccEmpty = share(all.filter((c) => c.army.clanUnits.length === 0 && c.army.clanSpells.length === 0).length, n);
+  const clanUnits = (c) => c.army.clanUnits;
+  const clanSpells = (c) => c.army.clanSpells;
+  const cc = brought(all, clanUnits, clanSpells);
+  const filled = all.filter((c) => !emptyCc(c));
+  const ccEmpty = share(n - filled.length, n);
+  const ccWhenFilled = filled.length > 0 && filled.length < n ? brought(filled, clanUnits, clanSpells) : void 0;
   const byHero = /* @__PURE__ */ new Map();
   for (const c of all) {
     for (const h of c.army.heroes) {
@@ -563,6 +580,7 @@ function summarizeKind(group, total, catalog, townHall, names) {
     parts,
     cc,
     ccEmpty,
+    ...ccWhenFilled && { ccWhenFilled },
     heroes,
     research: regulars(armyUsage(all.map((c) => ({ attack: true, armyShareCode: c.battle.code })), catalog))
   };
@@ -964,11 +982,12 @@ var isNum = (v) => num(v) !== void 0;
 var isList = (v, each) => Array.isArray(v) && v.every(each);
 var isRate = (v) => v === null || isNum(v);
 var isVs = (v, destruction) => v === void 0 || isRow(v) && isNum(v.battles) && isRate(v.threeStarRate) && isRate(v.avgStars) && (!destruction || isRate(v.avgDestruction));
-var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && isVs(a.vsSameOrHigher, false) && (a.heroes === void 0 || isList(a.heroes, isVariationHero)) && (a.cc === void 0 || isClanCastle(a.cc));
+var isVariation = (a) => isRow(a) && typeof a.code === "string" && isParts(a.units) && isParts(a.spells) && [a.battles, a.threeStarRate, a.avgStars].every(isNum) && isVs(a.vsSameOrHigher, false) && (a.heroes === void 0 || isList(a.heroes, isVariationHero)) && (a.cc === void 0 || isClanCastle(a.cc)) && (a.ccFilled === void 0 || isFilledClanCastle(a.ccFilled));
 var isVariationHero = (h) => isRow(h) && isNum(h.id) && isNum(h.share) && (h.pet === null || isNum(h.pet)) && isNumbers(h.equipment);
 var isClanCastle = (v) => isRow(v) && isParts(v.units) && isParts(v.spells) && isNum(v.share);
+var isFilledClanCastle = (v) => isClanCastle(v) && isRow(v) && isNum(v.filled) && typeof v.code === "string";
 var isPart = (p) => isRow(p) && [p.id, p.share, p.typical].every(isNum);
-var isTopPlayer = (p) => isRow(p) && typeof p.name === "string" && typeof p.tag === "string" && [p.attacks, p.threeStarRate, p.avgStars].every(isNum) && isRow(p.army) && typeof p.army.code === "string" && isParts(p.army.units) && isParts(p.army.spells) && isList(p.army.heroes, isVariationHero) && (p.army.cc === void 0 || isClanCastle(p.army.cc));
+var isTopPlayer = (p) => isRow(p) && typeof p.name === "string" && typeof p.tag === "string" && [p.attacks, p.threeStarRate, p.avgStars].every(isNum) && isRow(p.army) && typeof p.army.code === "string" && isParts(p.army.units) && isParts(p.army.spells) && isList(p.army.heroes, isVariationHero) && (p.army.cc === void 0 || isClanCastle(p.army.cc)) && (p.army.ccFilled === void 0 || isFilledClanCastle(p.army.ccFilled));
 function isKind(v) {
   if (!isRow(v) || typeof v.id !== "string" || !/^[\w-]+$/.test(v.id)) return false;
   if (!isNumbers(v.main) || v.main.length === 0 || !(v.siege === null || isNum(v.siege)) || !isNumbers(v.research)) return false;
@@ -976,6 +995,7 @@ function isKind(v) {
   if (v.topPlayers !== void 0 && !isList(v.topPlayers, isTopPlayer)) return false;
   if (v.cc !== void 0 && !isList(v.cc, isPart)) return false;
   if (v.ccEmpty !== void 0 && !isNum(v.ccEmpty)) return false;
+  if (v.ccWhenFilled !== void 0 && !isList(v.ccWhenFilled, isPart)) return false;
   return isList(v.variations, isVariation) && isList(v.parts, isPart) && isList(
     v.heroes,
     (h) => isRow(h) && isNum(h.id) && isNum(h.share) && isList(h.pets, (p) => isRow(p) && isNum(p.id) && isNum(p.share)) && isList(h.equipment, (e) => isRow(e) && isNumbers(e.ids) && isNum(e.share))
